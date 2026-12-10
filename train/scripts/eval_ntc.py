@@ -67,7 +67,7 @@ def main() -> None:
     if args.grid_bits < 16:
         with torch.no_grad():
             for g in model.grid.grids:
-                g.grid.copy_(quantize(g.grid, args.grid_bits))
+                g.grid.copy_(quantize(g.grid, args.grid_bits, train_cfg.get("grid_range")))
     elif args.grid_bits == 16:
         with torch.no_grad():
             for g in model.grid.grids:
@@ -81,7 +81,13 @@ def main() -> None:
     params = sum(p.numel() for p in model.parameters())
     grid_values = sum(g.grid.numel() for g in model.grid.grids)
     mlp_params = sum(p.numel() for p in model.mlp.parameters())
-    scale_offset_bits = 2 * 16 * len(model.grid.grids) if args.grid_bits < 16 else 0  # one fp16 min + step per grid
+    # One fp16 min + step per grid; a fixed range (M4b C1) is one fp16 number for the whole model.
+    if args.grid_bits >= 16:
+        scale_offset_bits = 0
+    elif train_cfg.get("grid_range") is not None:
+        scale_offset_bits = 16
+    else:
+        scale_offset_bits = 2 * 16 * len(model.grid.grids)
     total_bits = grid_values * args.grid_bits + scale_offset_bits + mlp_params * args.mlp_bits
     texels = h * w
     bpt = total_bits / texels

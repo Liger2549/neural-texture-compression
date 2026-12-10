@@ -182,7 +182,7 @@ Status: **Accepted** (in effect), **Open** (needs a choice), or **Superseded** (
 
 ## D10 — Latent quantization: range and bit depths
 
-**Date:** 2026-10-24 · **Milestone:** M4 · **Status:** Accepted
+**Date:** 2026-10-24 · **Milestone:** M4 · **Status:** Range superseded by D13 (M4b); bit depths and quantize-before-sampling still apply
 
 **Decision:**
 - **One scale/offset per grid, from the grid's own min and max.** `2**bits` evenly spaced levels between min and max; stored as one fp16 min + one fp16 step per grid (counted in the size).
@@ -210,3 +210,54 @@ Status: **Accepted** (in effect), **Open** (needs a choice), or **Superseded** (
 - *Noise → STE (the roadmap's original plan):* no measurable gain here, extra complexity.
 - *STE only:* worst of the three on `c8f4` 4-bit (31.92 vs 32.23 dB).
 - *A lower learning rate in the STE phase:* might reduce the flipping. Not tried; goes together with the open LR-schedule idea.
+
+---
+
+## D12 — Same-memory BC curve: how BC is shrunk
+
+**Date:** 2026-12-10 · **Milestone:** M4b · **Status:** Accepted
+
+**Decision:** For the same-memory BC curve (`train/scripts/bc_curve.py`), each source map is shrunk with a **box filter** (plain average of each 2×2 or 4×4 block, PIL `Image.BOX`), compressed with texconv as in D7, decoded, and stretched back to full resolution with **bilinear** filtering (PIL `Image.BILINEAR`). bpt is counted per texel of the full-resolution texture, so it compares directly with NTC.
+
+**Why:** Keep it simple first. The average is the single value with the lowest squared error for a block, so it suits a PSNR comparison. It has no ringing, and it matches how standard mipmaps are built. Bilinear upsampling is what the GPU's texture filter does when a smaller texture covers the same surface.
+
+**Alternatives considered:**
+- *Lanczos (`Image.LANCZOS`):* a weighted average over a wider neighbourhood, with small negative weights at the edges of the kernel. It keeps more detail, so BC might score a little higher. But it causes ringing (overshoot next to sharp edges), which is bad for maps with hard 0/1 edges like metalness. Not tried yet; could be added later as a stronger BC baseline.
+- *Max of each block:* rejected. It biases every map upward (brighter albedo, rougher surfaces, larger metal areas) and gives X/Y normal components that no texel in the block has. On the block 10, 20, 30, 40 its MSE is 350 vs 125 for the average.
+
+**Known simplifications:** albedo is averaged on sRGB-encoded values rather than in linear space, and shrunk normals are not renormalized. Both should matter little here, and are handled properly in M5 (mipmaps).
+
+**Note:** the NormalDX source is a 16-bit PNG. PIL loads it as 8-bit, so `bc_curve.py` compresses the 8-bit version, while `baseline.py` gave texconv the 16-bit file. At 2048² this moves normal PSNR from 47.01 to 47.17 dB; PSNR over all channels stays 46.1 dB. The reference (and NTC's training data) is the 8-bit version in both cases.
+
+---
+
+## D13 — Fixed quantization range [−1, 1] (replaces D10's per-grid min/max)
+
+**Date:** 2026-12-11 · **Milestone:** M4b · **Status:** Accepted
+
+**Decision:** Quantize every latent grid over the **fixed range [−1, 1]** instead of the grid's own min and max (`--grid-range 1`). After every optimizer step the grid values are clamped back into the range, so a value never sits outside it. The 2**bits levels stay evenly spaced.
+
+**Why:** Measured on `c8f4` 4-bit, 20k steps: 32.78 → **34.68 dB (+1.90)**, the biggest single gain in M4b, at the same 4.52 bpt. With min/max, a few outliers stretched the range, so most values fell on a few levels: 2.1–3.0 bits of entropy per 4-bit value. With a fixed range, QAT noise pushes the values to spread over all 16 levels: 3.6–3.9 bits. Clamping the stored values (not only the forward pass) keeps values at the edge trainable: their gradient is normal, so they can move back inside.
+
+**Alternatives considered:**
+- *Other range sizes:* [−0.5, 0.5] 34.46 dB and [−2, 2] 34.51 dB at 20k. The size mostly acts as a learning rate for the grid (Adam moves a value ~0.01 per step, whatever the range): too narrow jumps between levels, too wide spreads slowly. At 40k, [−2, 2] reached 34.97 vs 35.08 for [−1, 1]. [−1, 1] fits the grid learning rate 1e-2.
+- *Clamping only in the forward pass:* a value outside the range gets zero gradient and can never come back.
+- *Per-channel range (C2):* not tried. With a fixed range every channel already fills [−1, 1], and range size barely matters (above).
+- *Non-uniform levels (codebook / k-means):* would break hardware bilinear filtering of the latent textures in M7, since GPUs blend stored values linearly. The NTC paper's own scalar vs vector quantization comparison is within 0.5 dB.
+
+---
+
+## D14 — Loss weights: normal 2, roughness 3
+
+**Date:** 2026-12-11 · **Milestone:** M4b · **Status:** Accepted (revisit in M9 renderer)
+
+**Decision:** Per-channel loss weights **albedo 1, normal 2, roughness 3, metalness 1** (`--loss-weights roughness=3`; normal keeps `--normal-weight 2`).
+
+**Why:** The weights decide how the model shares its fixed capacity between maps; they move quality around, they don't add it. At 40k steps with D13: roughness 37.95 → **40.35 dB (+2.4)** for albedo −0.32, normal −0.11, metalness −0.09; PSNR over all channels 35.08 → 35.03, within GPU run-to-run noise (~0.1 dB). Against BC at about the same memory (1024², 6 bpt) roughness goes from 3.6 dB behind to 1.2 dB behind, and every other map stays ahead by 1.7 dB or more. Without the weight, longer training doesn't help roughness at all (37.93 at 20k, 37.95 at 40k): the extra capacity goes to other maps.
+
+**Alternatives considered:**
+- *All weights 1 (matches "PSNR over all channels" exactly):* best PSNR all at 20k (34.83 vs 34.68), but normals −0.87 dB. Normals change the lighting most, so they keep weight 2.
+- *Normal 2, roughness 1 (M3–M4 default):* roughness is the one map clearly behind BC.
+- *Higher roughness weight (5+):* not tried.
+
+PSNR can't settle this trade-off; how the maps look under lighting can. Revisit in the renderer (M9).

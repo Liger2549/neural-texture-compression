@@ -12,15 +12,16 @@ class LatentGrid(nn.Module):
         self.grid = nn.Parameter(torch.randn(1, channels, size, size) * 0.01)
         self.bits = 16      # target bit depth (16 = off, no quantization)
         self.mode = "off"   # "off", "noise" or "ste"
+        self.range = None   # None = the grid's own min/max; r = fixed range [-r, r] (M4b C1)
 
     def forward(self, uv: torch.Tensor) -> torch.Tensor:
         """(N, 2) UVs in [0, 1] -> (N, channels) codes, bilinearly blended from the 4 nearest grid points."""
         
         g = self.grid
         if self.mode == "noise":
-            g = quantize_noise(g, self.bits)
+            g = quantize_noise(g, self.bits, self.range)
         elif self.mode == "ste":
-            g = quantize_ste(g, self.bits)
+            g = quantize_ste(g, self.bits, self.range)
         
         coords = (uv * 2 - 1).reshape(1, -1, 1, 2)
         out = F.grid_sample(g, coords, mode="bilinear", padding_mode="border", align_corners=False)
@@ -85,28 +86,38 @@ class MultiResGrid(nn.Module):
             codes.append(g(uv))
         return torch.cat(codes, dim=1)
 
-def quantize(x: torch.Tensor, bits: int) -> torch.Tensor:
-    """Snap x onto 2**bits evenly spaced levels between its min and max, returned as floats."""
+def quant_range(x: torch.Tensor, fixed: float | None):
+    """The range the 2**bits levels are spread over: (lo, hi).
+
+    fixed=None -> the grid's own min and max (M4, D10); fixed=r -> the fixed range [-r, r] (M4b C1).
+    """
     
-    lo, hi = x.min(), x.max()
+    if fixed is None:
+        return x.min().detach(), x.max().detach()
+    return -fixed, fixed
+
+def quantize(x: torch.Tensor, bits: int, fixed: float | None = None) -> torch.Tensor:
+    """Snap x onto 2**bits evenly spaced levels between lo and hi (see quant_range), returned as floats."""
+
+    lo, hi = quant_range(x, fixed)
     levels = 2 ** bits - 1
     step = (hi - lo) / levels
     q = torch.clamp(torch.round((x - lo) / step), 0, levels)
     return q * step + lo
      
-def quantize_noise(x: torch.Tensor, bits: int) -> torch.Tensor:
+def quantize_noise(x: torch.Tensor, bits: int, fixed: float | None = None) -> torch.Tensor:
     """Training stand-in for quantize: add up to ±½ step of uniform noise instead of rounding."""
-    
-    lo, hi = x.min().detach(), x.max().detach()
+
+    lo, hi = quant_range(x, fixed)
     levels = 2 ** bits - 1
     step = (hi - lo) / levels
     q = torch.clamp((x - lo) / step + torch.rand_like(x) - 0.5, 0, levels)
     return q * step + lo
     
-def quantize_ste(x: torch.Tensor, bits: int) -> torch.Tensor:
+def quantize_ste(x: torch.Tensor, bits: int, fixed: float | None = None) -> torch.Tensor:
     """Training version of quantize: forward rounds onto the levels, backward passes the gradient straight through."""
-    
-    lo, hi = x.min().detach(), x.max().detach()
+
+    lo, hi = quant_range(x, fixed)
     levels = 2 ** bits - 1
     step = (hi - lo) / levels
     q = (x - lo) / step  

@@ -1,5 +1,91 @@
 # Progress Log
 
+## 2026-12-11 — M4b steps 1–6: training ablations, fixed quantization range, sweep with the new recipe
+
+**Done**
+- `train_ntc.py`: new flags, defaults unchanged so M4 runs still reproduce
+  - `--lr-schedule cosine`: scheduler and its step written by me
+  - `--sampling stratified`: idea mine (block corners + random offset per block), code by the AI after I explained it
+  - `--finetune`: round + freeze + mode off written by me (first try missed the `for` loop and set `g.grid.mode`; both silent bugs, found in review)
+  - `--grid-range`: clamp after each step written by me; `--loss-weights` by the AI
+- `latent.py`: `quant_range` written by me (fixed range or min/max); the three quantize functions use it (AI). 2 new tests, 35 in total, all passing
+- `sweep_m4b.py`, `plot_m4b.py` (AI): the 6 M4 configs × 4/8-bit with the new recipe, chart and table in `results/Metal016/m4b/sweep/`. The M4 sweep in `m4/sweep` is kept as it was
+- Decisions: D13 (fixed range [−1, 1]), D14 (loss weights normal 2, roughness 3); D10's min/max range marked superseded
+- Ablation table with every run: `docs/milestones/M4B-STEPS.md`
+
+**Results 1: ablations on `c8f4` 4-bit (seed 42)**
+
+| Change | PSNR all (dB) | Kept? |
+|---|---|---|
+| M4 starting point (5k steps, min/max range) | 32.26 | – |
+| Cosine LR decay (5k / 20k) | 32.08 / 32.66 | No |
+| **20k steps** | **32.78** | **Yes** (+0.52) |
+| Batch 4× / stratified sampling / freeze + fine-tune | 32.74 / 32.76 / 32.74 | No (all within noise) |
+| **Fixed range [−1, 1]** (20k) | **34.68** | **Yes** (+1.90) |
+| **40k steps** (with fixed range) | **35.08** | **Yes** (+0.40) |
+| **Roughness weight 3** (40k) | **35.03** | **Yes**: roughness +2.4 dB, others ≤ −0.3 |
+
+- **Training or capacity?** Neither, mostly quantization. Every training change except length was within noise. The fixed range gave the biggest gain: with min/max, a few outliers stretched the range and the 4-bit grids carried only 2.1–3.0 bits of information per value; with [−1, 1] they carry 3.6–3.9.
+- Longer training only paid off again after the fixed range: before it the curve was flat from ~14k, after it still rose at 40k. More information in the grids gives the model more to learn.
+- GPU non-determinism: two runs with the same seed and settings differed by 0.11 dB at step 20k, so the 0.16 dB threshold from M4 holds.
+
+**Results 2: sweep, M4 vs M4b (`results/Metal016/m4b/sweep/sweep.md`)**
+
+![M4 vs M4b](../results/Metal016/m4b/sweep/rd_chart.png)
+
+| Config | bpt (4-bit) | M4 → M4b, 4-bit | bpt (8-bit) | M4 → M4b, 8-bit |
+|---|---|---|---|---|
+| `m8` | 2.02 | 29.86 → 31.80 | 4.02 | 31.58 → 32.22 |
+| `c8f2` | 2.52 | 31.42 → 32.84 | 5.02 | 32.50 → 33.25 |
+| `c8f4` | 4.52 | 32.26 → 34.99 | 9.02 | 33.77 → 35.43 |
+| `c16f4` | 5.02 | 32.44 → 35.37 | 10.02 | 33.84 → 35.91 |
+| `3lvl` | 6.27 | 32.83 → **36.41** | 12.52 | 34.70 → **37.31** |
+| `full2` | 8.02 | 30.55 → 31.95 | 16.02 | 33.48 → 33.14 |
+
+**My findings**
+1. The recipe helps every config, not only `c8f4` where it was tuned. Configs with several grids gain the most (`3lvl` +3.6 dB at 4-bit), single grids the least (+1.4–1.9).
+2. **4-bit beats 8-bit at the same size:** spend bits on more grid, not more bits per value. `3lvl` 4-bit (6.27 bpt, 36.41 dB) beats `c8f4` 8-bit (9.02 bpt, 35.43 dB). 8-bit gains less from the recipe, probably because the range was tuned for 4-bit: at 8-bit the levels are 0.008 apart, less than one Adam step.
+3. **Against BC at the same memory:** `3lvl` 4-bit 36.41 dB at 6.27 bpt vs BC 1024² 30.94 dB at 6 bpt (+5.5 dB), and it now beats BC 1024² on every map, roughness included (41.96 vs 41.58).
+4. Against full-resolution BC (46.1 dB at 24 bpt) the gap is still ~9.7 dB, at 3.8× less memory.
+5. `full2` stays the weakest: 2 numbers per texel are not enough for 7 channels (metalness 28.8 dB at 4-bit), and it is the one run that got worse (8-bit −0.34 dB).
+
+**Decisions at the end of M4b (mine)**
+- `train_ntc.py` defaults stay as they were, so M4 commands still reproduce; the recipe is passed as flags (`sweep_m4b.py` `RECIPE`): `--steps 40000 --grid-range 1 --loss-weights roughness=3`
+- Main config for M5–M6: `c8f4` 4-bit; the final config is picked in M7 once decode cost is measured
+- Deferred: B1 positional encoding, B2 learned interpolation, B4 bigger MLP (decode cost; may interact with the M5 mip design)
+
+**Open issues**
+- 8-bit may want its own range or grid learning rate (not tuned).
+- Loss weights (D14) to be checked by eye in the renderer (M9).
+- Per-grid range (coarse 2, fine 1) not tried.
+
+**Next step**
+- M5: mipmaps (choose the approach with me first: latent pyramid or mip level as MLP input)
+
+## 2026-12-10 — M4b step 0: BC at the same memory (in progress)
+
+**Done**
+- Branch `m4b-closing-the-gap`. Step plan in `docs/milestones/M4B-STEPS.md`
+- `train/scripts/bc_curve.py`: each map shrunk to 1024² / 512² / 256², compressed with texconv, decoded, stretched back to 2048², compared with the full reference. `downscale` (box filter), `upsample` (bilinear) and `bits_per_texel` (per texel of the full texture) written by me, the rest by the AI
+- `plot_m4.py` (AI): the M4 chart now shows the BC curve, not only the full-resolution point
+- Decision: D12 (box filter for shrinking; Lanczos noted as a later option, max rejected)
+
+**Results (`results/Metal016/bc_curve/bc_curve.md`)**
+
+| BC stored at | bpt | PSNR all (dB) | albedo | normal | roughness | metalness |
+|---|---|---|---|---|---|---|
+| 2048² | 24 | 46.10 | 47.82 | 47.17 | 52.18 | 41.08 |
+| 1024² | 6 | 30.94 | 29.91 | 31.88 | 41.58 | 29.21 |
+| 512² | 1.5 | 27.76 | 27.38 | 30.20 | 36.99 | 23.84 |
+| 256² | 0.375 | 25.16 | 25.74 | 29.65 | 33.33 | 19.71 |
+
+- **At the same memory, every 4-bit M4 model already beats BC:** `c8f4` 32.26 dB at 4.52 bpt vs BC 1024² 30.94 dB at 6 bpt (+1.3 dB, 25% less memory); `3lvl` 32.83 dB at 6.27 bpt (+1.9 dB); `m8` 29.86 dB at 2.02 bpt vs ≈28.4 dB for BC (interpolated between 512² and 1024²).
+- The "11 dB behind BC" from M4 compared against BC with ~5× more memory.
+- Per map (`c8f4` vs BC 1024²): NTC wins on albedo (+1.4), normal (+0.7) and metalness (+2.6; BC blurs the hard 0/1 edges), but **loses on roughness (−4.3 dB)**. Candidate for D1 (loss weights).
+
+**Next step**
+- M4b step 1: cosine learning-rate decay (A1)
+
 ## 2026-10-25 — M4: Multi-resolution latents + quantization ✅
 
 **Done**
