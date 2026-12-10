@@ -6,6 +6,8 @@ qat_noise = quantization-aware training with noise only; qat_ste = noise, then S
 
 BC baseline: 24 bpt, 46.06 dB over all channels.
 
+BC at the same memory (`bc_curve.py`, see `results/Metal016/bc_curve/bc_curve.md`): 256² = 0.375 bpt, 25.16 dB, 512² = 1.5 bpt, 27.76 dB, 1024² = 6 bpt, 30.94 dB, 2048² = 24 bpt, 46.10 dB.
+
 ![quality vs bpt](rd_chart.png)
 
 | Config | Grids (channels × size²) | Method | Grid bits | bpt | PSNR all | albedo | normal | roughness | metalness |

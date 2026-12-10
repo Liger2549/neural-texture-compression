@@ -122,6 +122,23 @@ def test_quantize_levels_and_max_error():
         assert (xq - x).abs().max() <= step / 2 + 1e-5  # rounding error is at most half a step
 
 
+def test_quantize_fixed_range_worked_example():
+    # 2 bits = 4 levels in the fixed range [-1, 1]: -1, -1/3, 1/3, 1. The grid's own min/max are ignored,
+    # and values outside the range (-3, 2) snap to the edge levels.
+    x = torch.tensor([-3.0, -0.2, 0.1, 0.5, 2.0])
+    assert torch.allclose(quantize(x, 2, fixed=1.0), torch.tensor([-1.0, -1 / 3, 1 / 3, 1 / 3, 1.0]))
+
+
+def test_quantize_fixed_range_uses_all_levels_despite_outliers():
+    # Most values in [-1, 1] plus one big outlier: min/max wastes levels on the outlier, a fixed range does not.
+    torch.manual_seed(0)
+    x = torch.cat([torch.rand(10_000) * 2 - 1, torch.tensor([8.0])])
+    used_minmax = len(torch.unique(quantize(x, 4)))
+    used_fixed = len(torch.unique(quantize(x, 4, fixed=1.0)))
+    assert used_fixed == 16
+    assert used_minmax < 8
+
+
 def test_quantize_noise_error_range_and_gradient():
     torch.manual_seed(0)
     x = torch.randn(10_000, requires_grad=True)

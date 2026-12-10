@@ -1,0 +1,55 @@
+{
+  "date": "2026-12-11T01:09:34",
+  "material": "Metal016",
+  "run": "3lvl_q8",
+  "channels": [
+    16,
+    8,
+    4
+  ],
+  "sizes": [
+    128,
+    512,
+    1024
+  ],
+  "resolution": [
+    2048,
+    2048
+  ],
+  "params": 6560071,
+  "grid_values": 6553600,
+  "mlp_params": 6471,
+  "grid_bits": 8,
+  "mlp_bits": 16,
+  "size_bytes": 6566544,
+  "bpt": 12.524688720703125,
+  "bc_bpt": 24.0,
+  "psnr_all": 37.306022097077395,
+  "maps": [
+    {
+      "map": "albedo",
+      "channels": 3,
+      "psnr": 37.59711538850371,
+      "ssim": 0.9630671143531799
+    },
+    {
+      "map": "normal",
+      "channels": 2,
+      "psnr": 35.592146661015974,
+      "ssim": 0.9050652980804443,
+      "angle_error_deg": 2.0251612663269043
+    },
+    {
+      "map": "roughness",
+      "channels": 1,
+      "psnr": 42.23556965153772,
+      "ssim": 0.9681523442268372
+    },
+    {
+      "map": "metalness",
+      "channels": 1,
+      "psnr": 37.737583090331725,
+      "ssim": 0.9885302782058716
+    }
+  ]
+}

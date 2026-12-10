@@ -1,0 +1,146 @@
+{
+  "material": "Metal016",
+  "config": "train\\configs\\materials\\Metal016.json",
+  "resolution": [
+    2048,
+    2048
+  ],
+  "date": "2026-12-10T15:55:56",
+  "texconv": "default quality settings, no mips",
+  "downscale": "PIL BOX",
+  "upsample": "PIL BILINEAR",
+  "points": [
+    {
+      "size": 2048,
+      "bytes": 12582912,
+      "bpt": 24.0,
+      "psnr_all": 46.09777549182038,
+      "maps": [
+        {
+          "map": "albedo",
+          "channels": 3,
+          "bytes": 4194304,
+          "psnr": 47.823498060167886
+        },
+        {
+          "map": "normal",
+          "channels": 2,
+          "bytes": 4194304,
+          "psnr": 47.16718135491547,
+          "angle_error_deg": 0.5142817497253418
+        },
+        {
+          "map": "roughness",
+          "channels": 1,
+          "bytes": 2097152,
+          "psnr": 52.18308112024872
+        },
+        {
+          "map": "metalness",
+          "channels": 1,
+          "bytes": 2097152,
+          "psnr": 41.08176519842083
+        }
+      ]
+    },
+    {
+      "size": 1024,
+      "bytes": 3145728,
+      "bpt": 6.0,
+      "psnr_all": 30.943880438194377,
+      "maps": [
+        {
+          "map": "albedo",
+          "channels": 3,
+          "bytes": 1048576,
+          "psnr": 29.905488644205597
+        },
+        {
+          "map": "normal",
+          "channels": 2,
+          "bytes": 1048576,
+          "psnr": 31.878668384402204,
+          "angle_error_deg": 2.8550198078155518
+        },
+        {
+          "map": "roughness",
+          "channels": 1,
+          "bytes": 524288,
+          "psnr": 41.58498555900427
+        },
+        {
+          "map": "metalness",
+          "channels": 1,
+          "bytes": 524288,
+          "psnr": 29.209913407347244
+        }
+      ]
+    },
+    {
+      "size": 512,
+      "bytes": 786432,
+      "bpt": 1.5,
+      "psnr_all": 27.758804452367972,
+      "maps": [
+        {
+          "map": "albedo",
+          "channels": 3,
+          "bytes": 262144,
+          "psnr": 27.377151858247633
+        },
+        {
+          "map": "normal",
+          "channels": 2,
+          "bytes": 262144,
+          "psnr": 30.204819986152756,
+          "angle_error_deg": 3.43678617477417
+        },
+        {
+          "map": "roughness",
+          "channels": 1,
+          "bytes": 131072,
+          "psnr": 36.99024527146748
+        },
+        {
+          "map": "metalness",
+          "channels": 1,
+          "bytes": 131072,
+          "psnr": 23.838304092243057
+        }
+      ]
+    },
+    {
+      "size": 256,
+      "bytes": 196608,
+      "bpt": 0.375,
+      "psnr_all": 25.159895928727316,
+      "maps": [
+        {
+          "map": "albedo",
+          "channels": 3,
+          "bytes": 65536,
+          "psnr": 25.73756447333167
+        },
+        {
+          "map": "normal",
+          "channels": 2,
+          "bytes": 65536,
+          "psnr": 29.651155192629876,
+          "angle_error_deg": 3.672456741333008
+        },
+        {
+          "map": "roughness",
+          "channels": 1,
+          "bytes": 32768,
+          "psnr": 33.32706127433423
+        },
+        {
+          "map": "metalness",
+          "channels": 1,
+          "bytes": 32768,
+          "psnr": 19.70672833294667
+        }
+      ]
+    }
+  ]
+}

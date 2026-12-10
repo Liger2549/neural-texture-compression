@@ -1,0 +1,71 @@
+{
+  "date": "2026-12-11T00:41:38",
+  "material": "Metal016",
+  "config": {
+    "material": "train\\configs\\materials\\Metal016.json",
+    "milestone": "m4b/sweep",
+    "run": "3lvl_q4",
+    "channels": [
+      16,
+      8,
+      4
+    ],
+    "sizes": [
+      128,
+      512,
+      1024
+    ],
+    "grid_bits": 4,
+    "ste_from": 1.0,
+    "grid_range": 1.0,
+    "finetune": 0.0,
+    "steps": 40000,
+    "batch": 65536,
+    "sampling": "uniform",
+    "lr_grid": 0.01,
+    "lr_mlp": 0.001,
+    "lr_schedule": "constant",
+    "normal_weight": 2.0,
+    "loss_weights": [
+      "roughness=3"
+    ],
+    "log_every": 5000,
+    "seed": 42
+  },
+  "params": 6560071,
+  "train_seconds": 323.5,
+  "curve": [
+    [
+      5000,
+      34.025472816190614
+    ],
+    [
+      10000,
+      35.16033859189488
+    ],
+    [
+      15000,
+      35.64378118269065
+    ],
+    [
+      20000,
+      35.936647431630874
+    ],
+    [
+      25000,
+      36.115454078418175
+    ],
+    [
+      30000,
+      36.21740388600749
+    ],
+    [
+      35000,
+      36.31659307098204
+    ],
+    [
+      40000,
+      36.40529320726416
+    ]
+  ]
+}

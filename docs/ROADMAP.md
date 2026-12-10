@@ -177,6 +177,8 @@ M4 ended 11 dB below BC. M4b tries the ideas from the NTC paper (Vaidyanathan et
 - An ablation table: each change, its PSNR and gain over the previous step.
 - An answer to "is the gap to BC training or model capacity?"
 
+**Outcome (2026-12-11):** done, see `docs/milestones/M4B-STEPS.md` and PROGRESS.md. Kept: 40k steps, fixed quantization range [−1, 1] (D13), loss weight roughness 3 (D14). Not kept: cosine decay, freeze + fine-tune, bigger batch, stratified sampling. Answer: mostly neither; the 4-bit grids wasted half their bits on a min/max range stretched by outliers. **Deferred:** positional encoding and learned interpolation (and a bigger MLP). They add decode cost per pixel and may interact with the M5 mip design, so they wait until M7 measures the runtime cost.
+
 **Key concepts:** ablation study, learning-rate schedules, iso-storage vs iso-quality comparison.
 
 ---
