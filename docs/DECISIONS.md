@@ -261,3 +261,48 @@ Status: **Accepted** (in effect), **Open** (needs a choice), or **Superseded** (
 - *Higher roughness weight (5+):* not tried.
 
 PSNR can't settle this trade-off; how the maps look under lighting can. Revisit in the renderer (M9).
+
+---
+
+## D15 — Mipmaps: latent pyramid with shared levels + LOD as MLP input (hybrid)
+
+**Date:** 2026-12-24 · **Milestone:** M5 · **Status:** Accepted
+
+**Decision:** Follow the NTC paper's hybrid. The model stores a **pyramid of feature levels**; each level is a coarse + fine grid pair, 4× smaller per side than the level below. Level F0 (the M4b grids) serves mips 0–2, each later level serves 2 mips, and the last serves the remaining 3. One MLP is shared by all levels and gets one extra input, the **normalized LOD `m / 11`**. Each training step picks one mip in proportion to its area (plus 5% of steps uniform over all mips) and trains on the target mip chain (albedo averaged in linear space, normals renormalized).
+
+**Why:** Mip levels can't come from averaging latent codes, because the MLP is nonlinear: decode(average of codes) ≠ average of decode(codes). The pyramid gives each distance its own trained codes, so codes are never averaged over more than one mip step. The LOD input lets one level serve 2 mips, which cuts the extra storage from +33% (one level per mip) to **+6.7%** (`c8f4`: 4.52 → ~4.82 bpt).
+
+**Alternatives considered:**
+- *(a) Full latent pyramid, one level per mip, no LOD input:* every mip gets its own codes, but +33% storage. A level can't serve 2 mips without the LOD: both mips would read the same codes and get the same output.
+- *(b) One grid pair, averaged like GPU mipmaps, LOD as MLP input:* no extra file size, but the grids and the MLP compromise across all 12 levels, and two different areas can average to the same code while needing different colours. This gets worse the further out the mip.
+- *Naive (average the codes, no LOD):* wrong in theory; measured in step 2 as the baseline.
+- *Decode every texel under the pixel and average:* correct, but 4^m decodes per pixel at mip m.
+- *F0 serves mips 0–3 (as in the paper):* our fine grid is 1024² (the paper's first fine grid is ¼ of mip 0), so mip 3 is where F1's fine grid reaches 1 code per texel; switching there keeps every later level at the same codes-per-texel ratio.
+
+**Result (2026-12-27, `c8f4` 4-bit, M4b recipe, 60k steps, `results/Metal016/m5/c8f4_q4_60k/`):** 4.82 bpt. PSNR over all channels against the target mip chain:
+
+| Mip | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|---|
+| Hybrid | 34.55 | 38.01 | 38.85 | 41.63 | 43.47 | 39.43 | 42.18 | 40.51 | 44.05 |
+| Naive (M4b grids averaged) | 34.99 | 26.59 | 31.97 | 29.88 | 31.51 | 30.71 | 29.45 | 28.14 | 26.31 |
+| BC, all mips (32 bpt) | 46.10 | 44.84 | 43.78 | 42.90 | 42.31 | 41.76 | 41.70 | 42.96 | 46.49 |
+
+- The hybrid beats naive by 7–18 dB at every mip from 1 to 8; naive gets worse the further out (metalness stays black/white instead of turning grey).
+- Mip 0 is 0.44 dB below M4b (34.99). Training longer doesn't fix it (40k → 60k: +0.09, though mip 0 then gets ~43k steps, more than M4b's 40k), so the cause is sharing: F0's grids and the MLP also serve mips 1–2.
+- Ahead of full BC at mips 4 and 6, behind elsewhere, at 6.6× less memory.
+- Receding-plane render (`results/Metal016/m5/render/`): no aliasing; faint horizontal streaks in the last ~20 rows at the horizon (mips 9–11, the tiniest and least trained level).
+- Not tried, to keep the size: F0 serving only mips 0–1 (~+25% storage instead of +6.7%), which should help mip 0 and mips 1–2.
+
+---
+
+## D16 — Latent grids wrap at tile edges when rendering
+
+**Date:** 2026-12-27 · **Milestone:** M5 · **Status:** Accepted (revisit in M6 export / M7 shader)
+
+**Decision:** When a tiling texture is rendered, the latent grids are sampled with **wrap addressing** (`LatentGrid.wrap`: the opposite edge is copied around the grid before the bilinear lookup), like a GPU sampler set to wrap. Training keeps `grid_sample`'s border clamping.
+
+**Why:** The first receding-plane render showed a seam down the middle and stripes near the horizon: at each tile edge the clamped lookup repeated the edge codes instead of blending with the other side. For tiny grids this matters a lot (F4's fine grid is 4×4, so the clamped band is a quarter of the tile). Wrap only changes lookups within half a grid cell of a tile edge, which training rarely or never samples (for the small levels the texel centres sit on grid points). All PSNR numbers in this repo are measured with clamping.
+
+**Alternatives considered:**
+- *Keep clamping:* visible seams on every tiled surface.
+- *Train with wrap too:* more consistent, and what the shader will do; not done yet because every result so far uses clamping. To decide when M6 defines the export format (the sampler mode goes in the header).

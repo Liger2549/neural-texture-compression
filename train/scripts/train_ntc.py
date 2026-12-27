@@ -1,9 +1,14 @@
-"""M3/M4: train latent grid(s) + tiny MLP decoder on a whole material (all channels at once).
+"""M3-M5: train latent grid(s) + tiny MLP decoder on a whole material (all channels at once).
+
+With --mips (M5, D15) the model is a mip pyramid with the LOD as an extra MLP input, and every step trains on one
+level of the target mip chain, picked by mip_probs.
 
 Usage (from the repo root):
     .venv\\Scripts\\python.exe train/scripts/train_ntc.py                    # M3 setup: one 512² grid, 8 channels
     .venv\\Scripts\\python.exe train/scripts/train_ntc.py --run fast --steps 500
     .venv\\Scripts\\python.exe train/scripts/train_ntc.py --run c8f4 --channels 8 4 --sizes 256 1024
+    .venv\\Scripts\\python.exe train/scripts/train_ntc.py --milestone m5 --run c8f4_q4 --mips --channels 8 4 --sizes 256 1024 \\
+        --grid-bits 4 --steps 40000 --grid-range 1 --loss-weights roughness=3
 """
 import argparse
 import json
@@ -18,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ntc.material import load_config, load_material  # noqa: E402
 from ntc.latent import NTCModel, quantize, weighted_l2  # noqa: E402
 from ntc.metrics import psnr  # noqa: E402
+from ntc.mips import build_mip_chain, mip_probs  # noqa: E402
 from overfit import decode, texel_uvs  # noqa: E402
 
 
@@ -63,6 +69,11 @@ def main() -> None:
     p.add_argument("--loss-weights", nargs="+", default=[], metavar="MAP=W",
                    help="loss weight per map, e.g. normal=2 roughness=3; maps not named keep the defaults "
                         "(1, normals --normal-weight) (M4b D1)")
+    p.add_argument("--mips", action="store_true",
+                   help="mip pyramid + LOD input, trained on the whole target mip chain (M5, D15)")
+    p.add_argument("--uniform-mips", type=float, default=0.05,
+                   help="with --mips: share of steps that pick a mip uniformly instead of by area (paper: 0.05)")
+    p.add_argument("--log-mips", type=int, default=9, help="with --mips: log PSNR of mips 0..N-1")
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
@@ -71,6 +82,8 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if len(args.channels) != len(args.sizes):
         p.error("--channels and --sizes need one value per grid")
+    if args.mips and (args.finetune or args.sampling != "uniform"):
+        p.error("--mips works with --sampling uniform and without --finetune")
     if args.finetune and args.grid_bits >= 16:
         p.error("--finetune needs quantized grids (--grid-bits 4 or 8)")
     finetune_from = round(args.steps * (1 - args.finetune))  # last step of normal training; = steps when off
@@ -90,6 +103,18 @@ def main() -> None:
         if block * block * args.batch != h * w or h % block or w % block:
             p.error(f"--sampling stratified needs --batch to split {w}x{h} into square blocks (e.g. {1 << 16})")
 
+    # M5: the whole target mip chain, one (n*n, C) tensor + the UVs of its texels per mip.
+    num_mips = h.bit_length() if args.mips else 1   # 2048 -> 12 mips (2048² ... 1²)
+    if args.mips:
+        if h != w or h & (h - 1):
+            p.error("--mips needs a square, power-of-2 texture")
+        chain = build_mip_chain(ref, cfg)
+        chain_targets = [torch.from_numpy(t).to(device).reshape(-1, c) for t in chain]
+        chain_uvs = [texel_uvs(t.shape[0], t.shape[0], device) for t in chain]
+        mip_p = torch.tensor(mip_probs(num_mips, args.uniform_mips), dtype=torch.float32)
+        print("mip chance per step: " + ", ".join(f"{m}: {q:.1%}" for m, q in enumerate(mip_p.tolist())))
+        log_mips = min(args.log_mips, num_mips)
+
     # Step 6: per-channel loss weights from the config (normals count more).
     weights = torch.ones(c, device=device)
     for ch in cfg.channels:
@@ -105,8 +130,8 @@ def main() -> None:
     share = {ch.name: weights[ch.start:ch.start + ch.count].sum().item() / weights.sum().item() for ch in cfg.channels}
     print("loss share: " + ", ".join(f"{n} {s:.0%}" for n, s in share.items()))
 
-    model = NTCModel(out_dim=c, channels=args.channels, sizes=args.sizes).to(device)
-    for g in model.grid.grids:
+    model = NTCModel(out_dim=c, channels=args.channels, sizes=args.sizes, mips=num_mips if args.mips else None).to(device)
+    for g in model.grid.all_grids:
         g.bits = args.grid_bits
         g.range = args.grid_range
     params = sum(p.numel() for p in model.parameters())
@@ -127,43 +152,58 @@ def main() -> None:
     for step in range(1, args.steps + 1):
         if (args.grid_bits != 16) and step <= finetune_from:
             mode = "noise" if (step < args.steps * args.ste_from) else "ste"
-            for g in model.grid.grids:
+            for g in model.grid.all_grids:
                 g.mode = mode
 
         if step == finetune_from + 1:
             print(f"step {step:6d}  fine-tune: grids rounded to {args.grid_bits}-bit and frozen, training the MLP only")
             with torch.no_grad():
-                for g in model.grid.grids:
+                for g in model.grid.all_grids:
                     g.grid.copy_(quantize(g.grid, g.bits, g.range))
                     g.grid.requires_grad_(False)
                     g.mode = "off"
 
-        if block:
-            idx = stratified_indices(h, w, block, device)
+        if args.mips:
+            m = torch.multinomial(mip_p, 1).item()
+            idx = torch.randint(0, chain_uvs[m].shape[0], (args.batch,), device=device)
+            pred = model(chain_uvs[m][idx], m)
+            tgt = chain_targets[m][idx]
+            
         else:
-            idx = torch.randint(0, h * w, (args.batch,), device=device)
-        pred = model(uvs[idx])
-        loss = weighted_l2(pred, target[idx], weights)
+            if block:
+                idx = stratified_indices(h, w, block, device)
+            else:
+                idx = torch.randint(0, h * w, (args.batch,), device=device)
+            pred = model(uvs[idx])
+            tgt = target[idx]
+        loss = weighted_l2(pred, tgt, weights)
         opt.zero_grad()
         loss.backward()
         opt.step()
         if args.grid_range is not None:
             with torch.no_grad():
-                for g in model.grid.grids:
+                for g in model.grid.all_grids:
                     g.grid.clamp_(-args.grid_range, args.grid_range)
         if args.lr_schedule != "constant":
             scheduler.step()
 
         if step % args.log_every == 0 or step == args.steps:
             # Log the quality the stored model would really have: rounded grids (STE forward = quantize), no noise.
-            modes = [g.mode for g in model.grid.grids]
-            for g in model.grid.grids:
+            modes = [g.mode for g in model.grid.all_grids]
+            for g in model.grid.all_grids:
                 g.mode = "ste" if args.grid_bits < 16 else "off"
-            curve.append((step, psnr(ref, decode(model, uvs, h, w))))
-            for g, m in zip(model.grid.grids, modes):
+            if args.mips:
+                per_mip = [psnr(chain[k], decode(lambda u, k=k: model(u, k), chain_uvs[k], *chain[k].shape[:2]))
+                           for k in range(log_mips)]
+                curve.append((step, per_mip[0], per_mip))
+                mips_text = "  mips " + " ".join(f"{v:.1f}" for v in per_mip)
+            else:
+                curve.append((step, psnr(ref, decode(model, uvs, h, w))))
+                mips_text = ""
+            for g, m in zip(model.grid.all_grids, modes):
                 g.mode = m
             print(f"step {step:6d}  loss {loss.item():.6f}  PSNR {curve[-1][1]:.2f} dB  "
-                  f"lr grid {opt.param_groups[0]['lr']:.1e} mlp {opt.param_groups[1]['lr']:.1e}")
+                  f"lr grid {opt.param_groups[0]['lr']:.1e} mlp {opt.param_groups[1]['lr']:.1e}{mips_text}")
     seconds = time.perf_counter() - start
 
     torch.save(model.state_dict(), out / "model.pt")

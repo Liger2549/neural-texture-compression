@@ -1,5 +1,55 @@
 # Progress Log
 
+## 2026-12-27 — M5: Mipmaps ✅
+
+**Done**
+- Branch `m5-mipmaps`. Step plan in `docs/milestones/M5-STEPS.md`; decisions D15 (hybrid: latent pyramid + LOD input) and D16 (latent grids wrap at tile edges when rendering)
+- `train/ntc/mips.py`: target mip chain (albedo averaged in linear space, normals renormalized), mip sampling chances, LOD per screen pixel. `downsample_2x`, `normalize`, `mip_probs` and `lod_from_uv` written by me; sRGB conversion, storage ↔ working layout and `build_mip_chain` by the AI
+- `train/ntc/latent.py`: `latent_mip`, `level_of`, `level_sizes`, `MipPyramid.forward` and the LOD input in `NTCModel.forward` written by me; the `MipPyramid` setup, `pyramid_bpt`, `NTCModel(mips=...)` and `LatentGrid.wrap` by the AI
+- `train_ntc.py --mips`: picking the mip and the training step written by me; the mip chain on the GPU and per-mip logging by the AI
+- Scripts (AI): `build_mips.py` (mip chain pictures), `bc_mips.py` (BC per mip), `eval_mips.py` (per-mip table: BC / decoded-then-averaged / naive / hybrid), `render_plane.py` (receding-plane render)
+- 28 new tests, 63 in total, all passing
+- Deleted the concept docs (`docs/concepts/`): I'm not writing any more of them
+
+**Results: PSNR over all channels per mip, `c8f4` 4-bit (`results/Metal016/m5/`)**
+
+| Mip | Size | BC, all mips (32 bpt) | Decoded, then averaged (upper bound) | Naive (M4b grids averaged) | Hybrid 40k | **Hybrid 60k (4.82 bpt)** |
+|---|---|---|---|---|---|---|
+| 0 | 2048² | 46.10 | 34.99 | 34.99 | 34.46 | **34.55** |
+| 1 | 1024² | 44.84 | 40.47 | 26.59 | 37.69 | **38.01** |
+| 2 | 512² | 43.78 | 44.72 | 31.97 | 38.45 | **38.85** |
+| 3 | 256² | 42.90 | 48.43 | 29.88 | 40.86 | **41.63** |
+| 4 | 128² | 42.31 | 51.52 | 31.51 | 42.36 | **43.47** |
+| 5 | 64² | 41.76 | 53.72 | 30.71 | 39.28 | **39.43** |
+| 6 | 32² | 41.70 | 55.14 | 29.45 | 42.10 | **42.18** |
+| 7 | 16² | 42.96 | 55.43 | 28.14 | 37.55 | **40.51** |
+| 8 | 8² | 46.49 | 55.61 | 26.31 | 39.23 | **44.05** |
+
+"Decoded, then averaged" = the M4b model decoded at mip 0, then averaged: the right answer for that model, but 4^m decodes per pixel.
+
+**Findings**
+1. **Averaging latent codes doesn't give mips.** Naive is 12–29 dB below "decoded, then averaged" at mips 1–8, and the gap grows the further out. Metalness stays black/white instead of turning grey: the MLP ends in a sigmoid, so an averaged code still decodes to "metal" or "not metal".
+2. **The hybrid fixes it for +6.7% storage** (4.52 → 4.82 bpt): 7–18 dB better than naive at mips 1–8, and metalness turns grey at a distance like the target.
+3. **Mip 0 costs 0.44 dB** (34.99 → 34.55). Not too few steps: at 60k, mip 0 gets ~43k steps, more than M4b's 40k, and gained only +0.09 over the 40k run. The cause is sharing: F0's grids and the MLP also serve mips 1–2, which are also furthest below the upper bound.
+4. Against full BC with all its mips (32 bpt, 6.6× more memory): ahead at mips 4 and 6, behind elsewhere.
+5. **Render:** no mips sparkles near the horizon; reference, BC and hybrid are smooth; naive is streaky. The hybrid has faint horizontal streaks in the last ~20 rows (mips 9–11, the tiniest level).
+6. The small mips are noisy: mips 7–8 swing ±2 dB between training checkpoints, so their numbers from one run aren't reliable.
+
+**Decisions (mine)**
+- The hybrid (D15) instead of a full pyramid (+33% storage) or the LOD input alone
+- Keep the 60k model; don't grow the pyramid (F0 serving only mips 0–1, ~+25% storage) to win back mip 0
+- Skip the other configs (step 9): the final config is picked in M7 once decode cost is measured
+- No more concept docs
+
+**Open issues**
+- Mip 0 is 0.44 dB below M4b; F0 serving fewer mips not tried
+- The smallest levels (F3, F4) get few steps: noisy numbers, streaks at the horizon
+- Training clamps at grid borders, rendering wraps (D16); decide in M6 when the export format fixes the sampler mode
+- Trilinear filtering decodes 2 mips per pixel (2 MLP runs); M7 decides how to filter (the paper uses stochastic filtering)
+
+**Next step**
+- M6: export format + reference decoder, and 2–3 more materials
+
 ## 2026-12-11 — M4b steps 1–6: training ablations, fixed quantization range, sweep with the new recipe
 
 **Done**
@@ -201,7 +251,7 @@ Best result per config and bit depth (QAT noise only), next to quantizing after 
 - `train/scripts/overfit.py`: trains on random texel batches, logs full-image PSNR every 250 steps, saves checkpoint crops, config and metrics to `results/Metal016/m2/<run>/`
 - `train/scripts/compare_m2.py`: side-by-side figure, PSNR curve, results table (`results/Metal016/m2/m2.md`)
 - `matplotlib` added (D8); 14 pytest tests passing
-- `docs/concepts/spectral-bias.md`: why plain MLPs are blurry (written by me, restructured and grammar-checked with AI)
+- `docs/concepts/spectral-bias.md`: why plain MLPs are blurry (written by me, restructured and grammar-checked with AI; removed in M5)
 
 **Results (Metal016 albedo, 2048², 5000 steps, `results/Metal016/m2/m2.md`)**
 
@@ -228,7 +278,7 @@ Best result per config and bit depth (QAT noise only), next to quantizing after 
 - `rebuild_normal_z` and `psnr` written by me; SSIM and normal angle error added (`train/ntc/metrics.py`)
 - `train/scripts/baseline.py`: texconv compress → decode → measure. Measurement choices in D7
 - 9 pytest tests passing (`train/tests/`)
-- `docs/concepts/bc-compression.md`: BC explainer (written by me)
+- `docs/concepts/bc-compression.md`: BC explainer (written by me; removed in M5)
 - `docs/AI-USAGE.md`: what I did vs. what the AI assistant did
 
 **Results (Metal016, 2048², `results/Metal016/baseline.md`)**

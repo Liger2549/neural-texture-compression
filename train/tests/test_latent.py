@@ -1,6 +1,7 @@
 import torch
 
-from ntc.latent import LatentGrid, MultiResGrid, NTCModel, TinyMLP, grid_bpt, quantize, quantize_noise, quantize_ste, weighted_l2
+from ntc.latent import (LatentGrid, MipPyramid, MultiResGrid, NTCModel, TinyMLP, grid_bpt, latent_mip, level_of,
+                        level_sizes, pyramid_bpt, quantize, quantize_noise, quantize_ste, weighted_l2)
 
 
 def test_grid_lookup_shape():
@@ -172,3 +173,124 @@ def test_grid_modes():
     assert not torch.allclose(grid(uv), plain)     # ... and snapped onto the 4 levels
     grid.mode = "off"
     assert torch.equal(grid(uv), plain)
+
+
+def test_latent_mip_averages_2x2_blocks():
+    g = torch.arange(16, dtype=torch.float32).reshape(1, 1, 4, 4)   # rows 0-3, 4-7, 8-11, 12-15
+    out = latent_mip(g, 2)
+    assert out.shape == (1, 1, 2, 2)
+    torch.testing.assert_close(out[0, 0], torch.tensor([[2.5, 4.5], [10.5, 12.5]]))
+    torch.testing.assert_close(latent_mip(g, 1)[0, 0], torch.tensor([[7.5]]))
+
+
+def test_latent_mip_keeps_channels_and_small_grids():
+    g = torch.rand(1, 3, 8, 8)
+    assert latent_mip(g, 4).shape == (1, 3, 4, 4)
+    assert latent_mip(g, 2).shape == (1, 3, 2, 2)
+    torch.testing.assert_close(latent_mip(g, 8), g)      # already as small as the mip: unchanged
+    torch.testing.assert_close(latent_mip(g, 64), g)     # mip bigger than the grid: unchanged
+
+
+def test_level_of_2048():
+    # 12 mips (2048² ... 1²): F0 = mips 0-2, then 2 mips per level, the last level takes 9-11
+    assert [level_of(m, 12) for m in range(12)] == [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]
+
+
+def test_level_of_1024():
+    # 11 mips (1024² ... 1²): the chain ends on an even split, so the last level has 2 mips
+    assert [level_of(m, 11) for m in range(11)] == [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+
+
+def test_level_sizes():
+    assert level_sizes([256, 1024], 0) == [256, 1024]
+    assert level_sizes([256, 1024], 1) == [64, 256]
+    assert level_sizes([256, 1024], 2) == [16, 64]
+    assert level_sizes([256, 1024], 4) == [1, 4]            # 256 / 256 = 1
+    assert level_sizes([128, 512, 1024], 4) == [1, 2, 4]    # 128 / 256 < 1 -> stays 1
+
+
+def test_pyramid_levels_and_shapes():
+    p = MipPyramid(channels=[8, 4], sizes=[256, 1024], num_mips=12)
+    assert len(p.levels) == 5
+    assert [[g.grid.shape[-1] for g in level.grids] for level in p.levels] == [
+        [256, 1024], [64, 256], [16, 64], [4, 16], [1, 4]]
+    assert len(p.all_grids) == 10
+    uv = torch.rand(100, 2)
+    for m in range(12):
+        assert p(uv, m).shape == (100, 12)
+
+
+def test_pyramid_reads_the_right_level():
+    p = MipPyramid(channels=[2], sizes=[64], num_mips=8)     # 8 mips -> 3 levels: 64², 16², 4² (the last serves mips 5-7)
+    with torch.no_grad():
+        for j, level in enumerate(p.levels):
+            level.grids[0].grid.fill_(float(j))               # level j holds the value j everywhere
+    uv = torch.rand(10, 2)
+    for m in range(8):
+        assert torch.all(p(uv, m) == level_of(m, 8))
+
+
+def test_pyramid_bpt_c8f4():
+    # F0 alone: 8 ch x 256² + 4 ch x 1024² at 4 bits for 2048² = 0.5 + 4.0 = 4.5 bpt; the pyramid adds ~6.7%
+    p = MipPyramid(channels=[8, 4], sizes=[256, 1024], num_mips=12)
+    bpt = pyramid_bpt(p, 4, 2048)
+    assert abs(bpt - 4.8) < 0.01
+    assert abs(bpt / 4.5 - 1.0667) < 0.001
+
+
+def test_ntc_model_without_mips_is_unchanged():
+    model = NTCModel(out_dim=7, channels=[8, 4], sizes=[16, 64])
+    assert model.mlp.net[0].in_features == 12
+    assert model(torch.rand(50, 2)).shape == (50, 7)
+
+
+def test_ntc_model_with_mips_shapes():
+    model = NTCModel(out_dim=7, channels=[8, 4], sizes=[64, 256], mips=9)
+    assert model.mlp.net[0].in_features == 13              # 12 codes + 1 LOD
+    uv = torch.rand(50, 2)
+    for m in range(9):
+        out = model(uv, m)
+        assert out.shape == (50, 7)
+        assert 0.0 <= out.min() and out.max() <= 1.0
+
+
+def test_ntc_model_lod_column():
+    # Swap the MLP for "do nothing" to see exactly what it would receive: 12 codes, then mip / (mips - 1)
+    model = NTCModel(out_dim=7, channels=[8, 4], sizes=[64, 256], mips=9)
+    model.mlp = torch.nn.Identity()
+    uv = torch.rand(50, 2)
+    for m in range(9):
+        x = model(uv, m)
+        assert x.shape == (50, 13)
+        torch.testing.assert_close(x[:, :12], model.grid(uv, m))
+        torch.testing.assert_close(x[:, 12], torch.full((50,), m / 8))
+
+
+def test_ntc_model_lod_tells_mips_of_one_level_apart():
+    # Mips 3 and 4 read the same level (F1), so the same codes; only the LOD differs, and so must the output
+    model = NTCModel(out_dim=7, channels=[8, 4], sizes=[64, 256], mips=9)
+    uv = torch.rand(50, 2)
+    torch.testing.assert_close(model.grid(uv, 3), model.grid(uv, 4))
+    assert not torch.allclose(model(uv, 3), model(uv, 4))
+
+
+def test_grid_wrap_blends_opposite_edges():
+    # 1 channel, 4 points per side: column j holds the value j. At u = 0 (the tile edge) a wrapping lookup is
+    # halfway between the last column (3) and the first (0): 1.5. Clamping would give 0.
+    grid = LatentGrid(channels=1, size=4)
+    with torch.no_grad():
+        grid.grid.copy_(torch.arange(4.0).repeat(4, 1).reshape(1, 1, 4, 4))
+    uv = torch.tensor([[0.0, 0.5], [1.0, 0.5], [0.125, 0.5], [0.625, 0.5]])
+    grid.wrap = True
+    torch.testing.assert_close(grid(uv)[:, 0], torch.tensor([1.5, 1.5, 0.0, 2.0]))
+    grid.wrap = False
+    torch.testing.assert_close(grid(uv)[:, 0], torch.tensor([0.0, 3.0, 0.0, 2.0]))
+
+
+def test_grid_wrap_same_inside():
+    # Away from the edges, wrapping changes nothing
+    grid = LatentGrid(channels=3, size=16)
+    uv = 0.1 + 0.8 * torch.rand(200, 2)
+    no_wrap = grid(uv)
+    grid.wrap = True
+    torch.testing.assert_close(grid(uv), no_wrap)

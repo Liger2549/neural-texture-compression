@@ -42,4 +42,4 @@ Size of one grid: `bpt = channels × bits × (grid_size / texture_size)²`
   A few configs (grid sizes, channels, bit depths), PSNR vs bpt plot with the BC point.
   *Understand:* the rate–distortion trade-off.
 - [x] **9. Tests + write-up**
-  pytest, results table, PROGRESS.md, optional `docs/concepts/quantization.md`.
+  pytest, results table, PROGRESS.md.
