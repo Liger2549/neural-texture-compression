@@ -52,7 +52,7 @@ neural-texture-compression/
 │   ├── ROADMAP.md          # this file
 │   ├── PROGRESS.md         # running log: what was done, decisions, next step
 │   ├── DECISIONS.md        # design decisions with reasons
-│   └── concepts/           # short explainers written while learning
+│   └── milestones/         # step-by-step plan per milestone
 ├── assets/                 # source materials (Git LFS)
 ├── train/
 │   ├── ntc/                # python package: data, model, quantize, export, metrics
@@ -117,7 +117,6 @@ Rough pace: about one milestone per week. M3 and M7 take longer.
 
 **Acceptance criteria**
 - Side-by-side image: plain MLP vs Fourier features vs reference, with PSNR.
-- Short write-up in `docs/concepts/spectral-bias.md` (why plain MLPs are blurry).
 
 **Key concepts:** spectral bias, positional encoding, overfitting as compression.
 
@@ -194,6 +193,8 @@ M4 ended 11 dB below BC. M4b tries the ideas from the NTC paper (Vaidyanathan et
 
 **Acceptance criteria**
 - Per-mip quality table; no obvious aliasing in a receding-plane test image.
+
+**Outcome (2026-12-27):** done, see `docs/milestones/M5-STEPS.md` and PROGRESS.md. Chosen: the hybrid, a latent pyramid with shared levels + LOD as MLP input (D15). `c8f4` with the pyramid: 4.82 bpt (+6.7%), 7–18 dB better than averaging the M4b grids at mips 1–8, mip 0 −0.44 dB vs M4b. Receding-plane render without aliasing. Latent grids wrap at tile edges when rendering (D16).
 
 **Key concepts:** why filtering latents is not the same as filtering outputs.
 

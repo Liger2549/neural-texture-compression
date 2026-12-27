@@ -4,7 +4,7 @@ Compressing PBR materials into learned latent grids + a tiny MLP, decoded in rea
 
 ![Reference vs BC vs neural compression](docs/images/comparison.png)
 
-**Status:** work in progress. One model stores all 7 channels of a material in **4.5–6.3 bits per texel at 35–36.4 dB PSNR**. To fit in that memory, BC has to drop to 1024² (6 bpt) and gets 30.9 dB, so the neural version is **4–5.5 dB better at the same or smaller size**. Full-resolution BC is still sharper (46.1 dB) but needs 24 bpt, 4–5× more. See [results](#results-so-far). Next: mipmaps (M5), then a real-time GPU decoder (M7).
+**Status:** work in progress. One model stores all 7 channels of a material in **4.5–6.3 bits per texel at 35–36.4 dB PSNR**. To fit in that memory, BC has to drop to 1024² (6 bpt) and gets 30.9 dB, so the neural version is **4–5.5 dB better at the same or smaller size**. Full-resolution BC is still sharper (46.1 dB) but needs 24 bpt, 4–5× more. With a small pyramid of extra grids (+6.7%, 4.8 bpt) the same model also gives correct mipmaps for distant surfaces (M5). See [results](#results-so-far). Next: an export format (M6), then a real-time GPU decoder (M7).
 
 ## How it works
 
@@ -20,11 +20,34 @@ each latent stored as a 4-bit integer on 16 evenly spaced levels in [−1, 1]
 - **Latent grids + shared decoder.** The detail lives in learnable grids of codes at several resolutions, sampled bilinearly like GPU textures. A coarse grid gives many numbers per texel cheaply; a fine grid gives resolution with few numbers. One tiny MLP (about 5,400 params) shared by every texel turns the codes into albedo RGB, normal XY, roughness and metalness at once.
 - **Quantization-aware training.** The grids are stored as 4-bit integers. During training the grids get ±½ step of random noise (a stand-in for rounding that still has a gradient), so the model learns codes that survive the final rounding. The levels span a **fixed range [−1, 1]**, and the grids are clamped into it after every step; the noise then pushes the values to spread over all 16 levels.
 - **Training.** 40,000 steps of 65,536 random texels, per-channel weighted L2 loss (normals ×2, roughness ×3), Adam with a higher learning rate for the grid than for the MLP. About 4 minutes per material on a laptop GPU.
+- **Mipmaps.** Far away, a pixel needs the *average* of many texels, but averaging latent codes doesn't give that: the MLP is nonlinear, so decode(average of codes) ≠ average of decodes. Instead the model stores a pyramid of smaller grid pairs, each 4× smaller per side and serving about 2 mip levels, and the MLP gets the mip level as one extra input. Each training step picks one mip of the target mip chain.
 - **Random access.** Every texel decodes on its own, so the decoder can run per pixel in a shader.
 
 ## Results so far
 
-Metal016 (2048², 7 channels), RTX 3070 Laptop GPU. Full tables: [BC baseline](results/Metal016/baseline.md), [BC at the same memory](results/Metal016/bc_curve/bc_curve.md), [M2](results/Metal016/m2/m2.md), [M3](results/Metal016/m3/base/eval.md), [M4 sweep](results/Metal016/m4/sweep/sweep.md), [M4b sweep](results/Metal016/m4b/sweep/sweep.md).
+Metal016 (2048², 7 channels), RTX 3070 Laptop GPU. Full tables: [BC baseline](results/Metal016/baseline.md), [BC at the same memory](results/Metal016/bc_curve/bc_curve.md), [M2](results/Metal016/m2/m2.md), [M3](results/Metal016/m3/base/eval.md), [M4 sweep](results/Metal016/m4/sweep/sweep.md), [M4b sweep](results/Metal016/m4b/sweep/sweep.md), [M5 mips](results/Metal016/m5/c8f4_q4_60k/eval_mips.md).
+
+### Mipmaps (M5)
+
+`c8f4` with the mip pyramid, 4.82 bpt. PSNR over all channels against the target mip chain (albedo averaged in linear space, normals renormalized):
+
+| Mip | Size | Hybrid: pyramid + mip level input | Naive: M4b grids averaged into mips | BC with all mips (32 bpt) |
+|---|---|---|---|---|
+| 0 | 2048² | 34.55 | 34.99 | 46.10 |
+| 1 | 1024² | **38.01** | 26.59 | 44.84 |
+| 2 | 512² | **38.85** | 31.97 | 43.78 |
+| 3 | 256² | **41.63** | 29.88 | 42.90 |
+| 4 | 128² | **43.47** | 31.51 | 42.31 |
+| 6 | 32² | **42.18** | 29.45 | 41.70 |
+| 8 | 8² | **44.05** | 26.31 | 46.49 |
+
+- **Averaging the codes fails, and gets worse with distance** (naive, 26–32 dB). Metalness stays black and white instead of turning grey, because the MLP's output sigmoid pushes an averaged code back to 0 or 1.
+- **The pyramid fixes it for +6.7% storage**: 7–18 dB better than naive at every mip from 1 to 8, ahead of full BC at mips 4 and 6 with 6.6× less memory.
+- **Mip 0 costs 0.44 dB** compared with M4b. Training longer doesn't help (60k steps, more mip-0 steps than M4b had), so it's the price of the top grids also serving mips 1–2.
+
+Receding floor, far band enlarged 3× (metalness): reference, no mips (aliasing), BC, naive, hybrid.
+
+![Receding-plane render, far band](results/Metal016/m5/render/far_metalness.png)
 
 ### Quality vs size (M4b)
 
@@ -93,7 +116,7 @@ How the model got here (albedo):
 
 M2 used a 10× smaller budget (about 0.8 bpt for albedo only), so the M2 → M3 jump is not like for like. M2 showed that a single MLP can't memorise fine detail (spectral bias); M3 moves the detail into the grid.
 
-**Where it fails:** fine detail is still softer than full-resolution BC (36 vs 46 dB). Configs with a single grid gain the least from the M4b recipe, and `full2` (2 numbers per texel for 7 channels) stays weak on metalness. Not measured yet: the decode cost per pixel in a shader (M7), the price paid for the memory saved.
+**Where it fails:** fine detail is still softer than full-resolution BC (36 vs 46 dB). Configs with a single grid gain the least from the M4b recipe, and `full2` (2 numbers per texel for 7 channels) stays weak on metalness. With mipmaps, mip 0 is 0.44 dB below the mip-0-only model, and the smallest mips (9–11, the least trained level) show faint streaks at the horizon. Not measured yet: the decode cost per pixel in a shader (M7), the price paid for the memory saved.
 
 ## Milestones
 - [X] M0 Repository setup
@@ -102,7 +125,7 @@ M2 used a 10× smaller budget (about 0.8 bpt for albedo only), so the M2 → M3 
 - [X] M3 Latent grid + tiny decoder ([step plan](docs/milestones/M3-STEPS.md))
 - [X] M4 Multi-resolution + quantization ([step plan](docs/milestones/M4-STEPS.md))
 - [X] M4b Closing the gap: ablations from the NTC paper ([step plan + ablation table](docs/milestones/M4B-STEPS.md))
-- [ ] M5 Mipmaps
+- [X] M5 Mipmaps ([step plan + per-mip table](docs/milestones/M5-STEPS.md))
 - [ ] M6 Export format + reference decoder
 - [ ] M7 Real-time GPU decoder
 - [ ] M8 Fallback mode + auto selection
@@ -133,6 +156,14 @@ python -m venv .venv
 .venv\Scripts\python.exe train/scripts/eval_ntc.py --milestone m4b --run c8f4_q4
 .venv\Scripts\python.exe train/scripts/sweep_m4b.py
 .venv\Scripts\python.exe train/scripts/plot_m4b.py
+
+# M5: target mip chain, BC per mip, the mip pyramid model (~10 min), per-mip table, receding-plane render
+.venv\Scripts\python.exe train/scripts/build_mips.py
+.venv\Scripts\python.exe train/scripts/bc_mips.py
+.venv\Scripts\python.exe train/scripts/eval_mips.py
+.venv\Scripts\python.exe train/scripts/train_ntc.py --milestone m5 --run c8f4_q4_60k --mips --channels 8 4 --sizes 256 1024 --grid-bits 4 --grid-range 1 --steps 60000 --loss-weights roughness=3 --seed 42
+.venv\Scripts\python.exe train/scripts/eval_mips.py --milestone m5 --run c8f4_q4_60k
+.venv\Scripts\python.exe train/scripts/render_plane.py
 .venv\Scripts\python.exe -m pytest train/tests
 ```
 
@@ -143,7 +174,7 @@ The BC baseline needs `texconv.exe` from [DirectXTex](https://github.com/microso
 - [ROADMAP.md](docs/ROADMAP.md): goals, milestones, acceptance criteria
 - [DECISIONS.md](docs/DECISIONS.md): design decisions and why
 - [PROGRESS.md](docs/PROGRESS.md): what was done and measured, per milestone
-- [concepts/](docs/concepts/): short explainers ([BC compression](docs/concepts/bc-compression.md), [spectral bias](docs/concepts/spectral-bias.md))
+- [milestones/](docs/milestones/): step-by-step plan and results per milestone
 
 ## AI assistance
 This project is built with help from an AI coding assistant. What I did vs. what the assistant did is listed per milestone in [docs/AI-USAGE.md](docs/AI-USAGE.md).
